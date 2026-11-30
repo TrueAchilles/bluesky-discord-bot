@@ -4,6 +4,7 @@ const fs = require('fs').promises;
 const path = require('path');
 const http = require('http');
 const https = require('https');
+const { fetchNewTransactions, formatTransaction } = require('./sleeper');
 
 // Path to settings file
 const SETTINGS_FILE = path.join(__dirname, 'bot-settings.json');
@@ -73,13 +74,10 @@ const config = {
     mode: process.env.FILTER_MODE || 'none',
     caseSensitive: process.env.FILTER_CASE_SENSITIVE === 'true'
   },
-  fantasy: {
-    enabled: process.env.ESPN_ENABLED === 'true' || false,
-    leagueId: process.env.ESPN_LEAGUE_ID || '',
-    seasonId: parseInt(process.env.ESPN_SEASON_ID) || new Date().getFullYear(),
-    s2Cookie: process.env.ESPN_S2 || '',
-    swidCookie: process.env.ESPN_SWID || '',
-    checkInterval: parseInt(process.env.ESPN_CHECK_INTERVAL) || 60000
+  sleeper: {
+    enabled: process.env.SLEEPER_ENABLED === 'true',
+    leagueId: process.env.SLEEPER_LEAGUE_ID || '',
+    checkInterval: parseInt(process.env.SLEEPER_CHECK_INTERVAL) || 60000
   }
 };
 
@@ -104,10 +102,9 @@ const lastSeenPosts = new Map();
 const recentPostsCache = new Map(); // Map<handle, Set<postUri>>
 const CACHE_SIZE = 10; // Keep last 10 posts per account
 
-// ESPN Fantasy Football tracking
-let espnLeague = null; // ESPN league instance
-const fantasyTransactionCache = new Set(); // Track posted transaction IDs to prevent duplicates
-const FANTASY_CACHE_SIZE = 50; // Keep track of last 50 transactions
+// Sleeper fantasy football state
+let sleeperInitialized = false; // false until the first check has recorded existing transactions
+const sleeperSeen = new Set();  // transaction IDs already handled
 
 // Load settings from file
 async function loadSettings() {
@@ -132,6 +129,9 @@ async function loadSettings() {
       });
     }
     
+    if (saved.sleeperInitialized) sleeperInitialized = true;
+    if (saved.sleeperSeen) saved.sleeperSeen.forEach(id => sleeperSeen.add(id));
+
     console.log('✅ Loaded settings from file');
     
     // Merge with environment variable accounts (don't remove saved accounts)
@@ -198,6 +198,8 @@ async function saveSettings() {
       recentPostsCache: Object.fromEntries(
         Array.from(recentPostsCache.entries()).map(([handle, set]) => [handle, Array.from(set)])
       ),
+      sleeperInitialized,
+      sleeperSeen: Array.from(sleeperSeen),
       lastUpdated: new Date().toISOString()
     };
     
@@ -210,180 +212,6 @@ async function saveSettings() {
   }
 }
 
-// Initialize ESPN Fantasy League
-async function initializeESPN() {
-  if (!config.fantasy.enabled) {
-    console.log('⚠️  ESPN Fantasy Football is disabled');
-    return false;
-  }
-
-  if (!config.fantasy.leagueId || !config.fantasy.s2Cookie || !config.fantasy.swidCookie) {
-    console.error('❌ ESPN configuration incomplete');
-    console.error('   Required: ESPN_LEAGUE_ID, ESPN_S2, ESPN_SWID');
-    console.error('   Get these from your browser cookies (see documentation)');
-    return false;
-  }
-
-  try {
-    console.log(`🏈 Initializing ESPN Fantasy League (ID: ${config.fantasy.leagueId})...`);
-    
-    // Test authentication by making a simple API request
-    const testUrl = `https://lm-api-reads.espn.com/lm/site/v5/private/leagues/${config.fantasy.leagueId}`;
-    const headers = {
-      'Cookie': `espn_s2=${config.fantasy.s2Cookie}; SWID=${config.fantasy.swidCookie}`,
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-    };
-
-    console.log('🔐 Testing ESPN authentication...');
-    // We'll do a basic check - actual fetch will happen in checkFantasyTransactions
-    
-    console.log('✅ ESPN Fantasy Football initialized');
-    return true;
-  } catch (error) {
-    console.error('❌ Failed to initialize ESPN:', error.message);
-    return false;
-  }
-}
-
-// Fetch ESPN transactions using direct API calls with cookies
-async function fetchESPNTransactions() {
-  if (!config.fantasy.enabled) {
-    return [];
-  }
-
-  try {
-    console.log(`🏈 Fetching transactions from ESPN league...`);
-    
-    // ESPN API endpoint for transactions
-    const url = `https://lm-api-reads.espn.com/lm/site/v5/private/leagues/${config.fantasy.leagueId}/transactions?scoringPeriodId=-1`;
-    
-    const headers = {
-      'Cookie': `espn_s2=${config.fantasy.s2Cookie}; SWID=${config.fantasy.swidCookie}`,
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-    };
-
-    return new Promise((resolve, reject) => {
-      https.get(url, { headers }, (res) => {
-        let data = '';
-        
-        if (res.statusCode === 401 || res.statusCode === 403) {
-          console.error('❌ ESPN authentication failed - cookies may be expired');
-          resolve([]);
-          return;
-        }
-
-        res.on('data', chunk => data += chunk);
-        res.on('end', () => {
-          try {
-            const parsed = JSON.parse(data);
-            const transactions = parsed.transactions || [];
-            console.log(`   Found ${transactions.length} transaction(s)`);
-            resolve(transactions);
-          } catch (err) {
-            console.error('❌ Error parsing ESPN response:', err.message);
-            resolve([]);
-          }
-        });
-      }).on('error', (err) => {
-        console.error('❌ Error fetching from ESPN:', err.message);
-        resolve([]);
-      });
-    });
-  } catch (error) {
-    console.error('⚠️  Error fetching ESPN transactions:', error.message);
-    return [];
-  }
-}
-
-// Format ESPN transaction for Discord
-function formatFantasyTransaction(transaction) {
-  if (!transaction) return null;
-
-  const embed = new EmbedBuilder()
-    .setColor(0xFF6600)
-    .setTimestamp(new Date(transaction.executionDate));
-
-  const txType = transaction.type; // TRADE, WAIVER, PICKUP, DROP, etc.
-  
-  try {
-    switch (txType) {
-      case 'TRADE':
-        embed.setTitle('🔄 Trade Accepted');
-        if (transaction.trades && transaction.trades.length >= 2) {
-          const trade1 = transaction.trades[0];
-          const trade2 = transaction.trades[1];
-          const team1 = trade1.team?.name || 'Team 1';
-          const team2 = trade2.team?.name || 'Team 2';
-          const players1 = trade1.playerIds?.length || 0;
-          const players2 = trade2.playerIds?.length || 0;
-          
-          embed.addFields(
-            { name: team1, value: `Receives ${players2} player(s)`, inline: true },
-            { name: team2, value: `Receives ${players1} player(s)`, inline: true }
-          );
-        }
-        break;
-
-      case 'WAIVER':
-        embed.setTitle('📋 Waiver Claim');
-        const waiverTeam = transaction.teamsInvolved?.[0]?.name || 'Team';
-        const waiverPlayers = transaction.playerIds?.length || 0;
-        embed.addFields(
-          { name: 'Team', value: waiverTeam, inline: true },
-          { name: 'Players Claimed', value: waiverPlayers.toString(), inline: true }
-        );
-        break;
-
-      case 'PICKUP':
-      case 'FREEAGENT':
-        embed.setTitle('✅ Free Agent Pickup');
-        const pickupTeam = transaction.teamsInvolved?.[0]?.name || 'Team';
-        const pickupPlayers = transaction.playerIds?.length || 0;
-        embed.addFields(
-          { name: 'Team', value: pickupTeam, inline: true },
-          { name: 'Players Added', value: pickupPlayers.toString(), inline: true }
-        );
-        break;
-
-      case 'DROP':
-        embed.setTitle('❌ Player Dropped');
-        const dropTeam = transaction.teamsInvolved?.[0]?.name || 'Team';
-        const dropPlayers = transaction.playerIds?.length || 0;
-        embed.addFields(
-          { name: 'Team', value: dropTeam, inline: true },
-          { name: 'Players Dropped', value: dropPlayers.toString(), inline: true }
-        );
-        break;
-
-      default:
-        embed.setTitle('🏈 League Transaction')
-          .setDescription(txType);
-    }
-
-    embed.setFooter({ text: 'ESPN Fantasy Football' });
-    return embed;
-  } catch (error) {
-    console.error('Error formatting transaction:', error);
-    return null;
-  }
-}
-
-// Post ESPN transaction to Discord
-async function postFantasyTransaction(transaction) {
-  try {
-    const channel = await discord.channels.fetch(config.discord.channelId);
-    const embed = formatFantasyTransaction(transaction);
-    
-    if (embed) {
-      await channel.send({ embeds: [embed] });
-      console.log(`✅ Posted fantasy transaction to Discord`);
-      return true;
-    }
-  } catch (error) {
-    console.error('❌ Error posting fantasy transaction:', error.message);
-  }
-  return false;
-}
 
 // Login to Bluesky
 async function loginToBluesky() {
@@ -910,45 +738,34 @@ async function checkAllAccounts() {
   }
 }
 
-// Function to check for new fantasy transactions
-async function checkFantasyTransactions() {
-  if (!config.fantasy.enabled) {
-    return;
-  }
+// Poll Sleeper for new transactions and post them to Discord
+async function checkSleeper() {
+  if (!config.sleeper.enabled || !config.sleeper.leagueId) return;
 
-  console.log(`🏈 Checking for new fantasy transactions...`);
-  
   try {
-    const transactions = await fetchESPNTransactions();
-    
-    if (!transactions || transactions.length === 0) {
-      console.log(`   No new transactions found`);
-      return;
+    const wasInitialized = sleeperInitialized;
+    const { txs, teams, players } = await fetchNewTransactions(config.sleeper.leagueId, sleeperSeen);
+    const channel = await discord.channels.fetch(config.discord.channelId);
+
+    for (const tx of txs) {
+      // On the very first run, record existing transactions without posting them
+      if (wasInitialized) {
+        await channel.send({ embeds: [formatTransaction(tx, { teams, players })] });
+        console.log(`✅ Posted Sleeper ${tx.type}: ${tx.transaction_id}`);
+      }
+      sleeperSeen.add(tx.transaction_id);
     }
 
-    // Process new transactions
-    for (const transaction of transactions) {
-      const txId = transaction.id || transaction.transactionId;
-      
-      // Skip if already posted
-      if (fantasyTransactionCache.has(txId)) {
-        console.log(`   Skipping duplicate transaction: ${txId}`);
-        continue;
-      }
+    sleeperInitialized = true;
 
-      // Post new transaction
-      await postFantasyTransaction(transaction);
-      fantasyTransactionCache.add(txId);
-
-      // Trim cache if it gets too large
-      if (fantasyTransactionCache.size > FANTASY_CACHE_SIZE) {
-        const arr = Array.from(fantasyTransactionCache);
-        const toRemove = arr.slice(0, arr.length - FANTASY_CACHE_SIZE);
-        toRemove.forEach(id => fantasyTransactionCache.delete(id));
-      }
+    // Keep the seen list from growing forever
+    while (sleeperSeen.size > 500) {
+      sleeperSeen.delete(sleeperSeen.values().next().value);
     }
+
+    if (!wasInitialized || txs.length > 0) await saveSettings();
   } catch (error) {
-    console.error('❌ Error checking fantasy transactions:', error.message);
+    console.error('❌ Sleeper check failed:', error.message);
   }
 }
 
@@ -959,6 +776,14 @@ discord.once('clientReady', async () => {
   // Load saved settings first
   await loadSettings();
   
+  // Start Sleeper polling before the Bluesky check, so a Sleeper-only
+  // deployment without Bluesky credentials still runs
+  if (config.sleeper.enabled && config.sleeper.leagueId) {
+    console.log(`🏈 Sleeper integration active for league ${config.sleeper.leagueId}`);
+    checkSleeper();
+    setInterval(checkSleeper, config.sleeper.checkInterval);
+  }
+
   // Login to Bluesky
   const loggedIn = await loginToBluesky();
   
@@ -980,17 +805,6 @@ discord.once('clientReady', async () => {
       recentPostsCache.set(handle, new Set());
     }
   });
-  
-  // Initialize ESPN Fantasy Football if enabled
-  if (config.fantasy.enabled) {
-    const espnReady = await initializeESPN();
-    if (espnReady) {
-      console.log('✅ ESPN Fantasy Football integration active');
-      // Start checking for transactions every minute
-      checkFantasyTransactions();
-      setInterval(checkFantasyTransactions, config.fantasy.checkInterval);
-    }
-  }
   
   // Start checking for new posts
   checkAllAccounts();
