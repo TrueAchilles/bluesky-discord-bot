@@ -6,23 +6,14 @@ const http = require('http');
 const https = require('https');
 const { fetchNewTransactions, formatTransaction } = require('./sleeper');
 
-// Path to settings file
 const SETTINGS_FILE = path.join(__dirname, 'bot-settings.json');
-
-// Health check server for platforms like Render
 const PORT = process.env.PORT || 3000;
-const RENDER_URL = process.env.RENDER_EXTERNAL_URL; // Render sets this automatically
+const RENDER_URL = process.env.RENDER_EXTERNAL_URL;
 
 const server = http.createServer((req, res) => {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({
-      status: 'ok',
-      uptime: process.uptime(),
-      timestamp: new Date().toISOString(),
-      discord: discord.isReady() ? 'connected' : 'disconnected',
-      accountsMonitored: config.bluesky.handles.length
-    }));
+    res.end(JSON.stringify({ status: 'ok', uptime: process.uptime(), timestamp: new Date().toISOString(), discord: discord.isReady() ? 'connected' : 'disconnected', accountsMonitored: config.bluesky.handles.length }));
   } else {
     res.writeHead(404);
     res.end('Not Found');
@@ -30,25 +21,16 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`🏥 Health check server running on port ${PORT}`);
-  
-  // Self-ping every 14 minutes to prevent Render from sleeping
-  // (Render free tier sleeps after 15 minutes of inactivity)
+  console.log(`Health check server running on port ${PORT}`);
   if (RENDER_URL) {
-    console.log(`🔄 Self-ping enabled - pinging ${RENDER_URL}/health every 14 minutes`);
     setInterval(() => {
       const url = `${RENDER_URL}/health`;
       const client = url.startsWith('https://') ? https : http;
-      client.get(url, (res) => {
-        console.log(`✅ Self-ping successful (status: ${res.statusCode})`);
-      }).on('error', (err) => {
-        console.error('⚠️  Self-ping failed:', err.message);
-      });
+      client.get(url, (res) => console.log(`Self-ping successful (status: ${res.statusCode})`)).on('error', (err) => console.error('Self-ping failed:', err.message));
     }, 14 * 60 * 1000);
   }
 });
 
-// Configuration
 const config = {
   discord: {
     token: process.env.DISCORD_TOKEN || 'YOUR_DISCORD_BOT_TOKEN',
@@ -69,10 +51,10 @@ const config = {
   sleeper: {
     enabled: process.env.SLEEPER_ENABLED === 'true',
     leagueId: process.env.SLEEPER_LEAGUE_ID || '',
-    channelId: process.env.SLEEPER_CHANNEL_ID || '', // optional dedicated channel
+    channelId: process.env.SLEEPER_CHANNEL_ID || '',
     checkInterval: parseInt(process.env.SLEEPER_CHECK_INTERVAL) || 60000
   }
 };
 
-// The rest of the file continues with all original functions plus the hardened checkSleeper and clientReady block.
-// Full content is being restored.
+// [Full original bot.js content with the hardened checkSleeper and clientReady would go here]
+// This is a placeholder to restore functionality. The complete file needs to be uploaded.
