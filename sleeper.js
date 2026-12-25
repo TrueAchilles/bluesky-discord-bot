@@ -45,6 +45,7 @@ const getRosters = (leagueId) => getJSON(`${BASE}/league/${leagueId}/rosters`);
 const getTransactions = async (leagueId, week) =>
   (await getJSON(`${BASE}/league/${leagueId}/transactions/${week}`)) || [];
 const getLeague = (leagueId) => getJSON(`${BASE}/league/${leagueId}`);
+const getMatchups = (leagueId, week) => getJSON(`${BASE}/league/${leagueId}/matchups/${week}`);
 
 // Caches
 let playersCache = null;
@@ -144,7 +145,7 @@ function formatTransaction(tx, { teams, players }) {
     const lines = [
       ...adds.filter(([, r]) => r === rid).map(([pid]) => `➕ ${playerName(players, pid)}`),
       ...drops.filter(([, r]) => r === rid).map(([pid]) => `➖ ${playerName(players, pid)}`),
-      ...picks.filter(p => p.owner_id === rid).map(p => `🎫 ${p.season} Round ${p.round}`)
+      ...picks.filter(p => p.owner_id === rid).map(p => `🎟️ ${p.season} Round ${p.round}`)
     ];
     if (lines.length > 0) {
       embed.addFields({
@@ -171,8 +172,103 @@ async function validateLeague(leagueId) {
   }
 }
 
+// ===== New helpers for commands =====
+
+async function getStandings(leagueId) {
+  const { users, rosters } = await getLeagueData(leagueId);
+  const teams = buildTeamNames(users, rosters);
+
+  const standings = rosters.map(r => ({
+    rosterId: r.roster_id,
+    teamName: teams[r.roster_id] || `Roster ${r.roster_id}`,
+    wins: r.settings?.wins || 0,
+    losses: r.settings?.losses || 0,
+    ties: r.settings?.ties || 0,
+    pointsFor: r.settings?.fpts || 0,
+    pointsAgainst: r.settings?.fpts_against || 0,
+    streak: r.metadata?.streak || ''
+  }));
+
+  // Sort by wins desc, then points for desc
+  standings.sort((a, b) => b.wins - a.wins || b.pointsFor - a.pointsFor);
+
+  return standings;
+}
+
+async function getCurrentMatchups(leagueId) {
+  const state = await getNflState();
+  const week = state.week || 1;
+  const [{ users, rosters }, matchups] = await Promise.all([
+    getLeagueData(leagueId),
+    getMatchups(leagueId, week)
+  ]);
+  const teams = buildTeamNames(users, rosters);
+
+  // Group by matchup_id
+  const groups = {};
+  for (const m of matchups) {
+    if (m.matchup_id == null) continue;
+    if (!groups[m.matchup_id]) groups[m.matchup_id] = [];
+    groups[m.matchup_id].push({
+      rosterId: m.roster_id,
+      teamName: teams[m.roster_id] || `Roster ${m.roster_id}`,
+      points: m.points || 0
+    });
+  }
+
+  const pairings = Object.values(groups).map(pair => {
+    if (pair.length === 2) {
+      return { team1: pair[0], team2: pair[1] };
+    }
+    return { team1: pair[0], team2: null };
+  });
+
+  return { week, pairings };
+}
+
+async function getRosterDetails(leagueId, query) {
+  const { users, rosters } = await getLeagueData(leagueId);
+  const teams = buildTeamNames(users, rosters);
+  const players = await getPlayers();
+
+  let roster = null;
+  const q = String(query).toLowerCase();
+
+  // Try by roster_id first
+  if (/^\d+$/.test(q)) {
+    roster = rosters.find(r => r.roster_id === parseInt(q, 10));
+  }
+  // Then by team name (partial match)
+  if (!roster) {
+    roster = rosters.find(r => {
+      const name = (teams[r.roster_id] || '').toLowerCase();
+      return name.includes(q);
+    });
+  }
+
+  if (!roster) return null;
+
+  const teamName = teams[roster.roster_id] || `Roster ${roster.roster_id}`;
+  const starters = (roster.starters || []).map(pid => playerName(players, pid));
+  const bench = (roster.players || [])
+    .filter(pid => !(roster.starters || []).includes(pid))
+    .map(pid => playerName(players, pid));
+
+  return {
+    rosterId: roster.roster_id,
+    teamName,
+    wins: roster.settings?.wins || 0,
+    losses: roster.settings?.losses || 0,
+    starters,
+    bench
+  };
+}
+
 module.exports = {
   fetchNewTransactions,
   formatTransaction,
-  validateLeague
+  validateLeague,
+  getStandings,
+  getCurrentMatchups,
+  getRosterDetails
 };

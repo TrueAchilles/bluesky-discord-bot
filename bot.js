@@ -4,7 +4,7 @@ const fs = require('fs').promises;
 const path = require('path');
 const http = require('http');
 const https = require('https');
-const { fetchNewTransactions, formatTransaction } = require('./sleeper');
+const { fetchNewTransactions, formatTransaction, getStandings, getCurrentMatchups, getRosterDetails } = require('./sleeper');
 
 // Path to settings file
 const SETTINGS_FILE = path.join(__dirname, 'bot-settings.json');
@@ -832,6 +832,84 @@ discord.once('clientReady', async () => {
 
 // Listen for messages (commands)
 discord.on('messageCreate', handleCommand);
+
+// Sleeper league commands (available to everyone)
+discord.on('messageCreate', async (message) => {
+  if (message.author.bot) return;
+  const content = message.content.trim();
+  if (!content.startsWith('!sleeper')) return;
+
+  if (!config.sleeper.enabled || !config.sleeper.leagueId) {
+    await message.reply('❌ Sleeper integration is not enabled.');
+    return;
+  }
+
+  const args = content.slice(8).trim().split(/\s+/);
+  const cmd = args[0]?.toLowerCase();
+
+  try {
+    if (cmd === 'standings') {
+      const standings = await getStandings(config.sleeper.leagueId);
+      const embed = new EmbedBuilder()
+        .setTitle('🏆 League Standings')
+        .setColor(0x00A3E0)
+        .setFooter({ text: 'Sleeper Fantasy Football' });
+
+      const lines = standings.map((s, i) =>
+        `**${i + 1}.** ${s.teamName} — ${s.wins}-${s.losses}${s.ties ? `-${s.ties}` : ''} (${s.pointsFor.toFixed(1)} PF)`
+      );
+      embed.setDescription(lines.join('\n') || 'No standings available.');
+      await message.reply({ embeds: [embed] });
+
+    } else if (cmd === 'matchups') {
+      const { week, pairings } = await getCurrentMatchups(config.sleeper.leagueId);
+      const embed = new EmbedBuilder()
+        .setTitle(`🏈 Week ${week} Matchups`)
+        .setColor(0x3B82F6)
+        .setFooter({ text: 'Sleeper Fantasy Football' });
+
+      const lines = pairings.map(p => {
+        if (p.team2) {
+          return `**${p.team1.teamName}** ${p.team1.points.toFixed(1)}  vs  **${p.team2.teamName}** ${p.team2.points.toFixed(1)}`;
+        }
+        return `**${p.team1.teamName}** ${p.team1.points.toFixed(1)} (bye)`;
+      });
+      embed.setDescription(lines.join('\n') || 'No matchups found.');
+      await message.reply({ embeds: [embed] });
+
+    } else if (cmd === 'roster') {
+      if (args.length < 2) {
+        await message.reply('Usage: `!sleeper roster <team name or roster id>`');
+        return;
+      }
+      const query = args.slice(1).join(' ');
+      const roster = await getRosterDetails(config.sleeper.leagueId, query);
+      if (!roster) {
+        await message.reply(`❌ Could not find a team matching "${query}".`);
+        return;
+      }
+      const embed = new EmbedBuilder()
+        .setTitle(`📋 ${roster.teamName}`)
+        .setColor(0x10B981)
+        .setDescription(`Record: ${roster.wins}-${roster.losses}`)
+        .setFooter({ text: 'Sleeper Fantasy Football' });
+
+      if (roster.starters.length) {
+        embed.addFields({ name: 'Starters', value: roster.starters.join('\n').slice(0, 1024), inline: true });
+      }
+      if (roster.bench.length) {
+        embed.addFields({ name: 'Bench', value: roster.bench.join('\n').slice(0, 1024), inline: true });
+      }
+      await message.reply({ embeds: [embed] });
+
+    } else {
+      await message.reply('Available commands:\n`!sleeper standings`\n`!sleeper matchups`\n`!sleeper roster <team>`');
+    }
+  } catch (err) {
+    console.error('Sleeper command error:', err);
+    await message.reply('❌ Error fetching Sleeper data. Please try again later.');
+  }
+});
 
 // Login to Discord
 discord.login(config.discord.token);
